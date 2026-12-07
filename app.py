@@ -1,12 +1,19 @@
-"""Trizeno — see README.md. Python 3.9+ standard library only."""
+"""Trizeno — see README.md. Python 3.9+, data persisted in MongoDB (pymongo)."""
 # ---------------------------------------------------------------------------
-# Minimal HTTP/JSON plumbing (Python standard library only, no randomness).
+# HTTP/JSON plumbing and MongoDB helpers. No randomness, no clock reads.
 # ---------------------------------------------------------------------------
 import argparse
 import json
+import os
 import re
 from datetime import date
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from pymongo import MongoClient, ReturnDocument
+from pymongo.errors import DuplicateKeyError, PyMongoError
+
+DEFAULT_MONGODB_URI = "mongodb://localhost:27017"
+HIDDEN = {"_id": 0, "_seq": 0}   # internal fields never returned by the API
 
 
 class ApiError(Exception):
@@ -50,13 +57,51 @@ def r2(x):
     return round(x + 0.0, 2)
 
 
+class MongoStore:
+    """Thin layer over one MongoDB database.
+
+    * Every document's `_id` is its business id (e.g. BATCH-0001).
+    * `_seq` keeps creation order; lists are sorted by it.
+    * Ids come from the `counters` collection ($inc), so they are sequential
+      and survive restarts.
+    """
+    COLLECTIONS = ()
+
+    def __init__(self, db):
+        self.db = db
+        self.ensure_indexes()
+
+    def ensure_indexes(self):
+        pass
+
+    def reset(self):
+        for name in self.COLLECTIONS + ("counters",):
+            self.db[name].drop()
+        self.ensure_indexes()
+
+    def next_seq(self, counter):
+        doc = self.db.counters.find_one_and_update(
+            {"_id": counter}, {"$inc": {"seq": 1}}, upsert=True, return_document=ReturnDocument.AFTER)
+        return doc["seq"]
+
+    def insert(self, collection, doc_id, seq, doc):
+        self.db[collection].insert_one(dict(doc, _id=doc_id, _seq=seq))
+        return doc
+
+    def get(self, collection, doc_id):
+        return self.db[collection].find_one({"_id": doc_id}, HIDDEN)
+
+    def find(self, collection, query=None):
+        return list(self.db[collection].find(query or {}, HIDDEN).sort("_seq", 1))
+
+
 def make_handler(routes, store):
     compiled = [(m, re.compile("^" + p + "$"), fn) for m, p, fn in routes]
 
     class Handler(BaseHTTPRequestHandler):
-        server_version = "Trizeno/1.0"
+        server_version = "Trizeno/1.1"
 
-        def log_message(self, fmt, *args):  # keep output quiet and deterministic
+        def log_message(self, fmt, *args):  # keep output quiet
             pass
 
         def _send(self, status, payload):
@@ -95,6 +140,9 @@ def make_handler(routes, store):
                 raise ApiError(404, "not_found", f"no route for {path}")
             except ApiError as e:
                 self._send(e.status, {"error": {"code": e.code, "message": e.message}})
+            except PyMongoError as e:
+                self._send(503, {"error": {"code": "database_unavailable",
+                                           "message": f"MongoDB error: {e.__class__.__name__}"}})
 
         def do_GET(self):
             self._dispatch("GET")
@@ -105,20 +153,28 @@ def make_handler(routes, store):
     return Handler
 
 
-def make_server(routes, store_factory, seed_fn, port, seed):
-    store = store_factory()
-    if seed:
-        seed_fn(store)
-    return HTTPServer(("127.0.0.1", port), make_handler(routes, store))
+def build_server(routes, store, port, host="127.0.0.1"):
+    return HTTPServer((host, port), make_handler(routes, store))
 
 
-def main(name, routes, store_factory, seed_fn, default_port):
+def main(name, routes, store_cls, seed_fn, default_port, default_db):
     ap = argparse.ArgumentParser(description=name)
-    ap.add_argument("--port", type=int, default=default_port)
-    ap.add_argument("--seed", action="store_true", help="load the deterministic sample data")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", default_port)))
+    ap.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    ap.add_argument("--mongodb-uri", default=os.environ.get("MONGODB_URI", DEFAULT_MONGODB_URI))
+    ap.add_argument("--db", default=os.environ.get("MONGODB_DB", default_db))
+    ap.add_argument("--seed", action="store_true",
+                    help="DROP this app's collections, then load the deterministic sample data")
     args = ap.parse_args()
-    srv = make_server(routes, store_factory, seed_fn, args.port, args.seed)
-    print(f"{name} listening on http://127.0.0.1:{args.port} (seed={'on' if args.seed else 'off'})")
+    client = MongoClient(args.mongodb_uri, serverSelectionTimeoutMS=5000)
+    client.admin.command("ping")  # fail fast if MongoDB is unreachable
+    store = store_cls(client[args.db])
+    if args.seed:
+        store.reset()
+        seed_fn(store)
+    srv = build_server(routes, store, args.port, args.host)
+    print(f"{name} listening on http://{args.host}:{args.port} "
+          f"(db={args.db}, seed={'on' if args.seed else 'off'})")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -128,51 +184,47 @@ def main(name, routes, store_factory, seed_fn, default_port):
 # ---------------------------------------------------------------------------
 # Domain: MANY-TO-MANY  —  Bulk Tanks  <->  Retailers   (via Shipments)
 # One tank supplies many retailers, and one retailer is supplied by many
-# tanks. The Shipment is the association record that carries the link.
+# tanks. The Shipment document is the association that carries the link.
 # A tank cannot ship more milk than it holds.
 # ---------------------------------------------------------------------------
 
-
-class Store:
-    def __init__(self):
-        self.tanks = {}       # tank_id -> tank
-        self.retailers = {}   # retailer_id -> retailer
-        self.shipments = {}   # shipment_id -> shipment
-        self.next_tank = 1
-        self.next_retailer = 1
-        self.next_shipment = 1
+DEFAULT_DB = "trizeno_tank_distribution"
 
 
-def shipments_where(store, key, value):
-    return [s for s in store.shipments.values() if s[key] == value]
+class Store(MongoStore):
+    COLLECTIONS = ("tanks", "retailers", "shipments")
+
+    def ensure_indexes(self):
+        self.db.shipments.create_index("tank_id")
+        self.db.shipments.create_index("retailer_id")
 
 
 def tank_view(store, tank):
-    shipped = sum(s["volume_liters"] for s in shipments_where(store, "tank_id", tank["tank_id"]))
+    shipped = sum(s["volume_liters"] for s in store.find("shipments", {"tank_id": tank["tank_id"]}))
     return dict(tank, shipped_liters=r2(shipped), available_liters=r2(tank["volume_liters"] - shipped))
 
 
 def find(store, collection, kind, ident):
-    items = getattr(store, collection)
-    if ident not in items:
+    doc = store.get(collection, ident)
+    if doc is None:
         raise not_found(kind, ident)
-    return items[ident]
+    return doc
 
 
 def create_tank(store, body):
     tank = {
-        "tank_id": f"TANK-{store.next_tank:02d}",
         "name": field(body, "name", "str"),
         "filled_on": field(body, "filled_on", "date"),
         "volume_liters": field(body, "volume_liters", "positive"),
     }
-    store.next_tank += 1
-    store.tanks[tank["tank_id"]] = tank
+    seq = store.next_seq("tank")
+    tank = {"tank_id": f"TANK-{seq:02d}", **tank}
+    store.insert("tanks", tank["tank_id"], seq, tank)
     return 201, tank_view(store, tank)
 
 
 def list_tanks(store, body):
-    return 200, {"tanks": [tank_view(store, t) for t in store.tanks.values()]}
+    return 200, {"tanks": [tank_view(store, t) for t in store.find("tanks")]}
 
 
 def get_tank(store, tank_id, body):
@@ -181,17 +233,16 @@ def get_tank(store, tank_id, body):
 
 def create_retailer(store, body):
     retailer = {
-        "retailer_id": f"RET-{store.next_retailer:03d}",
         "name": field(body, "name", "str"),
         "city": field(body, "city", "str"),
     }
-    store.next_retailer += 1
-    store.retailers[retailer["retailer_id"]] = retailer
-    return 201, retailer
+    seq = store.next_seq("retailer")
+    retailer = {"retailer_id": f"RET-{seq:03d}", **retailer}
+    return 201, store.insert("retailers", retailer["retailer_id"], seq, retailer)
 
 
 def list_retailers(store, body):
-    return 200, {"retailers": list(store.retailers.values())}
+    return 200, {"retailers": store.find("retailers")}
 
 
 def get_retailer(store, retailer_id, body):
@@ -211,20 +262,19 @@ def create_shipment(store, body):
     if volume > available:
         raise ApiError(422, "insufficient_volume",
                        f"{volume} L requested but '{tank_id}' has only {available} L available")
+    seq = store.next_seq("shipment")
     shipment = {
-        "shipment_id": f"SHP-{store.next_shipment:04d}",
+        "shipment_id": f"SHP-{seq:04d}",
         "tank_id": tank_id,
         "retailer_id": retailer_id,
         "volume_liters": volume,
         "dispatched_on": dispatched_on,
     }
-    store.next_shipment += 1
-    store.shipments[shipment["shipment_id"]] = shipment
-    return 201, shipment
+    return 201, store.insert("shipments", shipment["shipment_id"], seq, shipment)
 
 
 def list_shipments(store, body):
-    return 200, {"shipments": list(store.shipments.values())}
+    return 200, {"shipments": store.find("shipments")}
 
 
 def get_shipment(store, shipment_id, body):
@@ -233,41 +283,43 @@ def get_shipment(store, shipment_id, body):
 
 def lineage_from_tank(store, tank_id, body):
     tank = get_tank(store, tank_id, body)[1]
-    ships = shipments_where(store, "tank_id", tank_id)
+    ships = store.find("shipments", {"tank_id": tank_id})
     retailer_ids = sorted({s["retailer_id"] for s in ships})
     return 200, {
         "relationship": "many-to-many",
         "tank": tank,
         "shipments": ships,
-        "retailers": [dict(store.retailers[r], received_liters=r2(sum(
+        "retailers": [dict(store.get("retailers", r), received_liters=r2(sum(
             s["volume_liters"] for s in ships if s["retailer_id"] == r))) for r in retailer_ids],
     }
 
 
 def lineage_from_retailer(store, retailer_id, body):
     retailer = get_retailer(store, retailer_id, body)[1]
-    ships = shipments_where(store, "retailer_id", retailer_id)
+    ships = store.find("shipments", {"retailer_id": retailer_id})
     tank_ids = sorted({s["tank_id"] for s in ships})
     return 200, {
         "relationship": "many-to-many",
         "retailer": retailer,
         "shipments": ships,
-        "source_tanks": [dict(store.tanks[t], supplied_liters=r2(sum(
+        "source_tanks": [dict(store.get("tanks", t), supplied_liters=r2(sum(
             s["volume_liters"] for s in ships if s["tank_id"] == t))) for t in tank_ids],
         "total_received_liters": r2(sum(s["volume_liters"] for s in ships)),
     }
 
 
 def lineage_graph(store, body):
-    nodes = [{"id": t, "type": "tank"} for t in store.tanks] + \
-            [{"id": r, "type": "retailer"} for r in store.retailers]
+    nodes = [{"id": t["tank_id"], "type": "tank"} for t in store.find("tanks")] + \
+            [{"id": r["retailer_id"], "type": "retailer"} for r in store.find("retailers")]
     edges = [{"from": s["tank_id"], "to": s["retailer_id"], "via": s["shipment_id"],
-              "volume_liters": s["volume_liters"]} for s in store.shipments.values()]
+              "volume_liters": s["volume_liters"]} for s in store.find("shipments")]
     return 200, {"relationship": "many-to-many", "nodes": nodes, "edges": edges}
 
 
 def health(store, body):
-    return 200, {"status": "ok", "app": "trizeno-tank-distribution", "relationship": "many-to-many"}
+    store.db.command("ping")
+    return 200, {"status": "ok", "app": "trizeno-tank-distribution", "relationship": "many-to-many",
+                 "database": "mongodb"}
 
 
 ROUTES = [
@@ -301,9 +353,5 @@ def seed(store):
                                 "dispatched_on": "2026-12-02"})
 
 
-def create_server(port=8004, seed_data=False):
-    return make_server(ROUTES, Store, seed, port, seed_data)
-
-
 if __name__ == "__main__":
-    main("Trizeno Tank Distribution (many-to-many)", ROUTES, Store, seed, 8004)
+    main("Trizeno Tank Distribution (many-to-many)", ROUTES, Store, seed, 8004, DEFAULT_DB)

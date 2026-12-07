@@ -1,18 +1,44 @@
-"""Tests for this app. Run with:  python -m unittest -v"""
+"""Tests for this app. Run with:  python -m unittest -v
+
+By default the tests use `mongomock` (an in-memory MongoDB stand-in), so no
+server is needed. Set TRIZENO_TEST_MONGODB_URI to run them against a real
+MongoDB instead; they then use (and drop) the database named in TEST_DB.
+"""
 import json
+import os
 import threading
 import unittest
 import urllib.error
 import urllib.request
 
-from app import create_server
+from app import DEFAULT_DB, ROUTES, Store, build_server, seed
+
+TEST_DB = DEFAULT_DB + "_test"
+
+
+def open_test_db():
+    uri = os.environ.get("TRIZENO_TEST_MONGODB_URI")
+    if uri:
+        from pymongo import MongoClient
+        return MongoClient(uri, serverSelectionTimeoutMS=10000)[TEST_DB]
+    import mongomock
+    return mongomock.MongoClient()[TEST_DB]
 
 
 class ApiTest(unittest.TestCase):
-    SEED = True
+    @classmethod
+    def setUpClass(cls):
+        cls.db = open_test_db()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.db.client.drop_database(TEST_DB)
 
     def setUp(self):
-        self.server = create_server(port=0, seed_data=self.SEED)
+        self.store = Store(self.db)
+        self.store.reset()
+        seed(self.store)
+        self.server = build_server(ROUTES, self.store, port=0)
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
